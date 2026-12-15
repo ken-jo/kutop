@@ -55,6 +55,7 @@ from ..config import (
     save_config,
 )
 from ..fetch import Fetcher
+from ..kubectl import kubectl_argv
 from ..model import Pod, Snapshot, fmt_age, age_seconds
 from ..regexsafe import (
     REGEX_MAX_LEN,
@@ -2371,10 +2372,6 @@ class TopApp(App):
         except Exception:
             pass
 
-    # legacy shim: the sidebar still calls set_sort_mode(mode)
-    def set_sort_mode(self, mode: str) -> None:
-        self.set_sort_key(mode)
-
     def action_toggle_group(self) -> None:
         """Toggle the node-grouped (topology) view."""
         self.cfg.group_by_node = not self.cfg.group_by_node
@@ -2502,10 +2499,6 @@ class TopApp(App):
             self._render_main_table()
         self._request_refresh()
 
-    # legacy shim: a CSV string still routes through the list-based selector
-    def change_namespaces(self, ns_csv: str) -> None:
-        self.set_namespaces([n for n in ns_csv.split(",")])
-
     def _sync_sidebar_ns(self) -> None:
         """Re-tick the sidebar checkboxes to match ``self.namespaces`` (best effort).
 
@@ -2555,13 +2548,11 @@ class TopApp(App):
 
     def _shell_cmd(self, pod: Pod) -> "list[str]":
         """argv for an interactive shell in the focused pod (bash, else sh)."""
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += [
+        cmd = kubectl_argv(
+            self.context,
             "exec", "-it", "-n", pod.namespace, pod.name, "--",
             "sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh",
-        ]
+        )
         return cmd
 
     def action_shell_pod(self) -> None:
@@ -2925,10 +2916,7 @@ class TopApp(App):
 
     def _do_delete_pod(self, name: str, ns: str) -> None:
         async def runner() -> None:
-            cmd = ["kubectl"]
-            if self.context:
-                cmd += ["--context", self.context]
-            cmd += ["delete", "pod", name, "-n", ns]
+            cmd = kubectl_argv(self.context, "delete", "pod", name, "-n", ns)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -3018,11 +3006,7 @@ class TopApp(App):
 
     def _restart_cmd(self, target: str, ns: str) -> "list[str]":
         """argv for ``kubectl rollout restart`` (same --context plumbing as delete)."""
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += ["rollout", "restart", target, "-n", ns]
-        return cmd
+        return kubectl_argv(self.context, "rollout", "restart", target, "-n", ns)
 
     def _do_restart_rollout(self, target: str, ns: str) -> None:
         async def runner() -> None:

@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple, Optional
 
 from . import model
+from .kubectl import kubectl_argv
 from .model import Node, Pod, PVC, Event, Summary, Snapshot
 
 _log = logging.getLogger("kutop.fetch")
@@ -310,10 +311,7 @@ class Fetcher:
 
     # ── low-level kubectl ────────────────────────────────────────────────────
     def _base(self) -> list[str]:
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        return cmd
+        return kubectl_argv(self.context)
 
     def _run(self, *args: str, timeout: int = _KUBECTL_TIMEOUT) -> str:
         """Run kubectl, returning stdout. Raises on non-zero exit/timeout/cancel.
