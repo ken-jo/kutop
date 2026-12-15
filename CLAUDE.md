@@ -119,7 +119,7 @@ presentation (ordering, timezone, thresholds).
   Screenshot/Quit — that replaced the old hamburger ThemeMenuModal: the ☰ header icon reveals
   the sidebar or focuses its first MENU button, and Esc inside the sidebar returns focus to the
   pod table); `options.py` the `OptionsModal` with a guided in-app health-probe editor on the Profile tab
-  (add/remove probes with name, URL, optional label+regex field; live apply + Esc/Cancel revert); `table.py` the drag-resizable main table;
+  (add/remove probes with name, URL, optional label+regex field; live apply + Esc/Cancel revert); `table.py` the drag-resizable main table; `podview.py` the pure, Textual-free pod filter/classify/sort functions that `TopApp` delegates to (unit-test there, not through a mounted app);
   `header.py` the header widgets; `widgets.py` the remaining presentation widgets (SummaryBar,
   TrendGraph, ConfirmModal, …); `render/theme.tcss` the styles. Pod-name filter (`/` search
   and `--filter` flag) detects regex metacharacters and compiles if valid at render time; invalid

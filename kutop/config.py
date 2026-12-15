@@ -425,11 +425,8 @@ def _build_column_registry() -> "dict[str, ColumnSpec]":
         return Text(pod.namespace, style="dim")
 
     def c_ready_pod(pod, ctx):
-        ok = False
-        parts = (pod.ready or "").split("/")
-        if len(parts) == 2 and parts[0] == parts[1] and parts[0] not in ("", "0"):
-            ok = True
-        return Text(pod.ready or "-", style="green" if ok else "yellow")
+        return Text(pod.ready or "-",
+                    style="green" if pod.fully_ready else "yellow")
 
     def c_phase_pod(pod, ctx):
         style = {

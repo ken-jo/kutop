@@ -19,7 +19,6 @@ import asyncio
 import copy
 import logging
 import os
-import re
 import subprocess
 import threading
 from collections import deque
@@ -61,9 +60,8 @@ from ..regexsafe import (
     REGEX_MAX_LEN,
     REGEX_META,
     has_nested_quantifier,
-    looks_like_regex,
-    safe_compile,
 )
+from . import podview
 from .header import MetricsIndicator, ThemeHeader, ThemeHeaderIcon
 from .modals import DescribeModal, EventDetailModal, LogViewerModal, YamlViewModal
 from .sidebar import SidebarPanel, SidebarState
@@ -273,10 +271,7 @@ def _status_glyph(pod: Pod) -> tuple[str, str]:
     if pod.phase == "Pending":
         return "◐", "bold yellow"
     if pod.phase == "Running":
-        parts = pod.ready.split("/")
-        if len(parts) == 2 and parts[0] == parts[1] and parts[0] != "0":
-            return "●", "bold green"
-        return "◐", "bold yellow"
+        return ("●", "bold green") if pod.fully_ready else ("◐", "bold yellow")
     return "●", "dim"
 
 
@@ -1539,12 +1534,8 @@ class TopApp(App):
     @classmethod
     def _safe_regex(cls, term: str):
         """A compiled case-insensitive regex for ``term``, or ``None`` to fall
-        back to substring. Returns ``None`` for a plain term, an invalid
-        pattern, an over-long term, or a catastrophic-backtracking shape — so
-        the matcher can never raise or hang the render path."""
-        if not looks_like_regex(term):
-            return None
-        return safe_compile(term, re.IGNORECASE, max_len=cls._REGEX_MAX_LEN)
+        back to substring (see :func:`podview.safe_name_regex`)."""
+        return podview.safe_name_regex(term, max_len=cls._REGEX_MAX_LEN)
 
     @classmethod
     def _term_is_regex(cls, term: str) -> bool:
@@ -1566,13 +1557,8 @@ class TopApp(App):
         if cached_matcher is not None and cached_term == term:
             return cached_matcher
 
-        rx = self._safe_regex(term)
-        if rx is not None:
-            matcher = lambda name: bool(rx.search(name[:256]))  # noqa: E731
-        else:
-            sub = term.lower()
-            matcher = lambda name: sub in name.lower()  # noqa: E731
-        self._filter_cache = (term, matcher, rx is not None)
+        matcher, is_regex = podview.make_name_matcher(term)
+        self._filter_cache = (term, matcher, is_regex)
         return matcher
 
     def _filter_is_regex(self, term: str) -> bool:
@@ -1584,43 +1570,21 @@ class TopApp(App):
         cached_term, _, is_rx = self._filter_cache
         return bool(is_rx) and cached_term == term
 
-    @staticmethod
-    def _is_problem(pod: Pod) -> bool:
-        """A pod is a 'problem' if not cleanly Running / has restarts / oom / crash."""
-        if pod.oomkilled or pod.crashloop or pod.restarts > 0:
-            return True
-        if pod.phase not in ("Running", "Succeeded"):
-            return True
-        if pod.phase == "Running":
-            parts = (pod.ready or "").split("/")
-            if not (len(parts) == 2 and parts[0] == parts[1] and parts[0] not in ("", "0")):
-                return True
-        return False
-
-    @staticmethod
-    def _is_completed(pod: Pod) -> bool:
-        # "Finished/dead" pods that hide_completed (default on) removes: completed
-        # jobs, evicted/failed pods, and pods being deleted (Terminating). This is
-        # what keeps a dead pod from lingering beside its live replacement.
-        return pod.terminating or pod.phase in ("Succeeded", "Completed", "Failed")
+    # Filtering/sorting rules live in the pure ``podview`` module; these keep the
+    # TopApp API (used by the renderer and tests) bound to the app's settings.
+    _is_problem = staticmethod(podview.is_problem)
+    _is_completed = staticmethod(podview.is_completed)
 
     def _visible_pods(self, pods: list[Pod]) -> list[Pod]:
         """Apply config-driven + live filters (name / hide_completed / only_problems)."""
         term = (self._search_term or "").strip()
-        matcher = self._compile_filter(term) if term else None
-        namespaces = set(self.namespaces)
-        out = []
-        for pd in pods:
-            if namespaces and pd.namespace not in namespaces:
-                continue
-            if matcher is not None and not matcher(pd.name):
-                continue
-            if self.cfg.hide_completed and self._is_completed(pd):
-                continue
-            if self.cfg.only_problems and not self._is_problem(pd):
-                continue
-            out.append(pd)
-        return out
+        return podview.visible_pods(
+            pods,
+            matcher=self._compile_filter(term) if term else None,
+            namespaces=self.namespaces,
+            hide_completed=self.cfg.hide_completed,
+            only_problems=self.cfg.only_problems,
+        )
 
     def _render_main_table(self) -> None:
         snap = self.snapshot
@@ -1754,51 +1718,12 @@ class TopApp(App):
         return _fit_cell(name, self.cfg.name_width)
 
     def _sort_value(self, pod: Pod):
-        """Return the comparable key for the active sort_key.
-
-        Returns a tuple whose first element drives ordering and whose second is
-        the pod name (stable tiebreak). For descending sorts the renderer flips
-        the result; we keep the tiebreak ascending so equal rows stay readable.
-        """
-        key = self.cfg.sort_key
-        if key == "cpu":
-            return (pod.cpu_mcpu,)
-        if key == "mem":
-            return (pod.mem_mi,)
-        if key == "cpu_pct":
-            return (pod.cpu_pct,)
-        if key == "mem_pct":
-            return (pod.mem_pct,)
-        if key == "restarts":
-            return (pod.restarts,)
-        if key == "phase":
-            return (pod.phase,)
-        if key == "node":
-            return (pod.node,)
-        if key == "namespace":
-            return (pod.namespace,)
-        if key == "name":
-            return (pod.name,)
-        if key == "age":
-            # numeric by seconds; unknown ages sort last (treated as 0 = newest).
-            # NOTE: larger age = older. Ascending shows youngest first.
-            return (pod.age_secs or 0,)
-        if key == "storage":
-            return (pod.storage_used_mi if pod.storage_used_mi is not None else -1,)
-        if key == "owner":
-            return (pod.owner_kind,)
-        # default: profile-driven weight (priority)
-        return (self.profile.weight_for(pod.name),)
+        """The comparable key for the active sort_key (see :mod:`podview`)."""
+        return podview.sort_value(pod, self.cfg.sort_key, self.profile.weight_for)
 
     def _sorted_pods(self, pods: list[Pod]) -> list[Pod]:
-        desc = self.cfg.sort_desc
-        # numeric keys sort high->low by default when descending is requested;
-        # for the profile "priority" sort the natural (ascending weight) order is
-        # the intended default, so sort_desc simply reverses whatever it produces.
-        ordered = sorted(pods, key=lambda pd: (self._sort_value(pd), pd.name))
-        if desc:
-            ordered.reverse()
-        return ordered
+        return podview.sort_pods(
+            pods, self.cfg.sort_key, self.cfg.sort_desc, self.profile.weight_for)
 
     def _render_events(self) -> None:
         et = self.query_one("#events_table", DataTable)
