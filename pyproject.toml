@@ -75,6 +75,8 @@ profiles = []
 test = [
     "pytest>=9,<10; python_version >= '3.10'",
     "pytest>=8.4,<9; python_version < '3.10'",
+    # parallel runner: the Textual pilot tests dominate wall time (~4x on 4 cores)
+    "pytest-xdist>=3.6,<4",
     "ruff==0.16.5",
 ]
 

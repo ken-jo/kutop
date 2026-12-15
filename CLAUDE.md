@@ -13,7 +13,7 @@ user's `kubectl` + kubeconfig exactly as `kubectl` would. PyPI/package/import na
 
 ```bash
 python -m pip install -e ".[profiles,test]"   # dev install
-pytest -q                                     # full test suite
+pytest -q -n auto                             # full test suite (parallel, pytest-xdist)
 pytest tests/test_cli_config.py::test_name    # single test
 ruff check                                    # lint
 python -m compileall -q kutop kubetop tools   # byte-compile check (CI gate)

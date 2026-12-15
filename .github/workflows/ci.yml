@@ -33,7 +33,7 @@ jobs:
         run: ruff check
 
       - name: Unit tests
-        run: pytest -q
+        run: pytest -q -n auto
 
       - name: CLI smoke tests
         run: |
@@ -82,4 +82,4 @@ jobs:
       - name: Smoke against latest deps
         run: |
           python -m kutop --self-test
-          pytest -q
+          pytest -q -n auto
