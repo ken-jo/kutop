@@ -76,6 +76,7 @@ from .widgets import (
     TrendGraph,
     ConfirmModal,
     bar_gauge,
+    shared_bar_gauge,
     level_color,
 )
 
@@ -89,6 +90,11 @@ __all__ = [
 ]
 
 _HISTORY = 120
+# Search-as-you-type: below this many pods the table re-renders on every
+# keystroke (cheap, feels instant); at or above it the re-render is debounced so
+# typing a word into a large table does not freeze for a full rebuild per key.
+_SEARCH_DEBOUNCE_MIN_PODS = 300
+_SEARCH_DEBOUNCE_SECS = 0.12
 _HIDDEN_THEMES = {"ansi-dark", "ansi-light"}
 # Toast detail used when the pod list failed but the previous one is kept on
 # screen — the table is deliberately NOT empty, so say why.
@@ -157,7 +163,11 @@ class RenderCtx:
 
     def gauge(self, value, kind: str):
         warn, crit = self._app.cfg.threshold(kind)
-        return bar_gauge(value, warn, crit)
+        # Hot path (one call per gauge cell per refresh): hand the memoised
+        # Text straight to the table. Safe because nothing downstream mutates a
+        # gauge cell — DataTable renders the object as-is and Rich wraps/splits
+        # into copies. Use ``bar_gauge`` (which copies) anywhere else.
+        return shared_bar_gauge(value, warn, crit)
 
     def pod_name_cell(self, pod: Pod) -> Text:
         return self._app._pod_name_cell(pod)
@@ -412,6 +422,7 @@ class TopApp(App):
         self._discover_namespaces = discover_namespaces
         self._auto_refresh = auto_refresh
         self._refresh_timer = None
+        self._search_timer = None  # pending debounced search re-render
         self._loaded = False
         self._quit_hint_deadline = 0.0
         # last startup-failure text, so column rebuilds while unloaded can
@@ -1644,8 +1655,11 @@ class TopApp(App):
             # ── grouped view: node header rows, then that node's pods ──────────
             nodes = list(snap.nodes)
             node_names = {n.name for n in nodes}
+            pods_by_node: "dict[str, list[Pod]]" = {}
+            for pd in pods:
+                pods_by_node.setdefault(pd.node, []).append(pd)
             for n in nodes:
-                node_pods = self._sorted_pods([pd for pd in pods if pd.node == n.name])
+                node_pods = self._sorted_pods(pods_by_node.get(n.name, []))
                 mt.add_row(*node_cells(n), key=f"node:{n.name}")
                 for pod in node_pods:
                     mt.add_row(*self._indent_pod_cells(pod, cols, ctx),
@@ -2469,6 +2483,7 @@ class TopApp(App):
         if not self._search_term and self.query_one("#search_bar", SearchBar).has_class("-hidden"):
             return
         self._search_term = ""
+        self._cancel_search_render()
         bar = self.query_one("#search_bar", SearchBar)
         bar.set_value("")
         bar.set_class(True, "-hidden")
@@ -2482,14 +2497,38 @@ class TopApp(App):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Live-filter the pod table as the user types in the search bar."""
-        if event.input.id == "search_input":
-            self._search_term = event.value
+        if event.input.id != "search_input":
+            return
+        if event.value == self._search_term and self._search_timer is None:
+            return  # programmatic echo (e.g. clear_search's set_value(""))
+        self._search_term = event.value
+        if not self._loaded:
             self._sync_sidebar_state()
-            if self._loaded:
-                self._render_main_table()
+            return
+        if len(self.snapshot.pods) < _SEARCH_DEBOUNCE_MIN_PODS:
+            self._cancel_search_render()
+            self._render_main_table()  # also syncs the sidebar
+            return
+        self._sync_sidebar_state()
+        self._cancel_search_render()
+        self._search_timer = self.set_timer(
+            _SEARCH_DEBOUNCE_SECS, self._flush_search_render)
+
+    def _cancel_search_render(self) -> None:
+        if self._search_timer is not None:
+            self._search_timer.stop()
+            self._search_timer = None
+
+    def _flush_search_render(self) -> None:
+        """Run a debounced search re-render now (timer fire or Enter)."""
+        pending = self._search_timer is not None
+        self._cancel_search_render()
+        if pending and self._loaded:
+            self._render_main_table()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search_input":
+            self._flush_search_render()
             # keep the filter applied; move focus back to the table
             try:
                 self.query_one("#main_table", DataTable).focus()

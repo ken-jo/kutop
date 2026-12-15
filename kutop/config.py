@@ -229,7 +229,7 @@ def list_profiles() -> "list[str]":
 # helpers so this module needs no import of model/rich at module load.
 
 
-@dataclass
+@dataclass(frozen=True)
 class ColumnSpec:
     key: str                       # stable id used in config + registry lookup
     label: str                     # header text
@@ -299,7 +299,28 @@ COLUMN_TO_SORT_KEY = {
 }
 
 
+_COLUMN_REGISTRY: "Optional[dict[str, ColumnSpec]]" = None
+
+
+def _column_registry() -> "dict[str, ColumnSpec]":
+    """The shared, build-once column registry (read-only: do not mutate).
+
+    The registry is pure (no config/state goes into it), and callers such as
+    ``Config.visible_columns`` run once per pod per refresh, so rebuilding its
+    ~40 closures every call was a measurable share of the main-table render.
+    """
+    global _COLUMN_REGISTRY
+    if _COLUMN_REGISTRY is None:
+        _COLUMN_REGISTRY = _build_column_registry()
+    return _COLUMN_REGISTRY
+
+
 def build_column_registry() -> "dict[str, ColumnSpec]":
+    """Return the column registry (a fresh dict over the shared specs)."""
+    return dict(_column_registry())
+
+
+def _build_column_registry() -> "dict[str, ColumnSpec]":
     """Construct the column registry.
 
     Accessors import :mod:`model` and rich locally so importing this module
@@ -570,7 +591,7 @@ HEAVY_REFRESH_EVERY = 3
 
 def default_visible_columns() -> list:
     """Return the built-in visible table columns in default display order."""
-    reg = build_column_registry()
+    reg = _column_registry()
     return [k for k in _DEFAULT_COLUMN_ORDER if reg[k].default_visible]
 
 
@@ -702,15 +723,15 @@ class Config:
     # ── derived helpers ──────────────────────────────────────────────────
     def threshold(self, kind: str) -> "tuple[int, int]":
         """Return (warn, crit) for kind in {cpu, mem, pvc}."""
-        return {
-            "cpu": (self.cpu_warn, self.cpu_crit),
-            "mem": (self.mem_warn, self.mem_crit),
-            "pvc": (self.pvc_warn, self.pvc_crit),
-        }.get(kind, (self.cpu_warn, self.cpu_crit))
+        if kind == "mem":
+            return (self.mem_warn, self.mem_crit)
+        if kind == "pvc":
+            return (self.pvc_warn, self.pvc_crit)
+        return (self.cpu_warn, self.cpu_crit)
 
     def visible_columns(self) -> list:
         """Return the ordered list of visible column keys (validated)."""
-        reg = build_column_registry()
+        reg = _column_registry()
         out = [k for k in self.columns if k in reg]
         return out or [k for k in _DEFAULT_COLUMN_ORDER
                        if reg[k].default_visible]
@@ -796,7 +817,7 @@ def _deep_merge(base: dict, over: dict) -> dict:
 
 def _config_from_dict(d: dict) -> Config:
     """Build a validated :class:`Config` from a fully-merged nested dict."""
-    reg = build_column_registry()
+    reg = _column_registry()
     view = d.get("view", {}) or {}
     cluster = d.get("cluster", {}) or {}
     th = d.get("thresholds", {}) or {}
@@ -1241,7 +1262,7 @@ def dump_config_yaml(cfg: Optional[Config] = None) -> str:
     """
     if cfg is None:
         cfg = _config_from_dict(_default_config_dict())
-    reg = build_column_registry()
+    reg = _column_registry()
 
     def b(v: bool) -> str:
         return "true" if v else "false"
