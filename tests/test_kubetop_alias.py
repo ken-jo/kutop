@@ -21,12 +21,13 @@ def test_import_kubetop_matches_kutop_version() -> None:
 
 
 def test_legacy_kubetop_submodule_imports_resolve_to_kutop() -> None:
-    # the shim sets kubetop.__path__ = kutop.__path__, so legacy imports such
-    # as ``import kubetop.config`` keep resolving to kutop's modules
+    # legacy imports such as ``import kubetop.config`` resolve to the very
+    # same module object as ``kutop.config`` (never a second copy)
     import kubetop.config as alias_config
     import kutop.config as real_config
 
-    assert alias_config.__file__ == real_config.__file__
+    assert alias_config is real_config
+    assert alias_config.Config is real_config.Config
     assert alias_config.CONFIG_PATH == real_config.CONFIG_PATH
     assert callable(alias_config.load_config)
 
