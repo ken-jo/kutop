@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-17
+
 ### Changed
 
 - **Faster main table on large clusters.** The column registry is built once
