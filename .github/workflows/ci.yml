@@ -10,7 +10,9 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which has no Python 3.9 build for
+    # actions/setup-python, and 3.9 is the supported floor (see CLAUDE.md).
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +35,7 @@ jobs:
         run: ruff check
 
       - name: Unit tests
-        run: pytest -q
+        run: pytest -q -n auto
 
       - name: CLI smoke tests
         run: |
@@ -82,4 +84,4 @@ jobs:
       - name: Smoke against latest deps
         run: |
           python -m kutop --self-test
-          pytest -q
+          pytest -q -n auto

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Optional, TextIO
 
 from .fetch import current_context_name
+from .kubectl import kubectl_argv
 
 
 METRICS_SERVER_COMPONENTS_URL = (
@@ -39,12 +40,7 @@ class MetricsPreflight:
         return self.status == "available"
 
 
-def _kubectl_cmd(context: Optional[str], *args: str) -> list[str]:
-    cmd = ["kubectl"]
-    if context:
-        cmd += ["--context", context]
-    cmd.extend(args)
-    return cmd
+_kubectl_cmd = kubectl_argv
 
 
 def _run_kubectl(context: Optional[str], *args: str, timeout: int = 6) -> subprocess.CompletedProcess:

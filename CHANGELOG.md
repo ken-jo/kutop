@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Changed
+
+- **Faster main table on large clusters.** The column registry is built once
+  instead of on every render, bar gauges are cached, and the node-grouped view
+  buckets pods in one pass. A 2000-pod table renders in about 113 ms instead of
+  162 ms.
+- **Search no longer re-renders on every keystroke for large tables.** With 300
+  or more pods the table re-renders once typing pauses (120 ms) or on Enter;
+  smaller tables still update on each key.
+- **The `kubetop` alias now shares kutop's modules,** so `kubetop.config.Config`
+  is the same class as `kutop.config.Config`, and `python -m kubetop` works.
+
+### Internal
+
+- Pod filtering and sorting moved to a pure `kutop/render/podview.py`.
+- `kubectl_argv()` builds the base kubectl command in one place; the Describe
+  and YAML modals share a base class; dead shims removed.
+- Tests no longer write the real `~/.config/kutop`, and run in parallel with
+  pytest-xdist (`pytest -q -n auto`).
+
 ## 0.6.0 - 2026-09-02
 
 ### Fixed

@@ -19,7 +19,6 @@ import asyncio
 import copy
 import logging
 import os
-import re
 import subprocess
 import threading
 from collections import deque
@@ -56,14 +55,14 @@ from ..config import (
     save_config,
 )
 from ..fetch import Fetcher
+from ..kubectl import kubectl_argv
 from ..model import Pod, Snapshot, fmt_age, age_seconds
 from ..regexsafe import (
     REGEX_MAX_LEN,
     REGEX_META,
     has_nested_quantifier,
-    looks_like_regex,
-    safe_compile,
 )
+from . import podview
 from .header import MetricsIndicator, ThemeHeader, ThemeHeaderIcon
 from .modals import DescribeModal, EventDetailModal, LogViewerModal, YamlViewModal
 from .sidebar import SidebarPanel, SidebarState
@@ -76,6 +75,7 @@ from .widgets import (
     TrendGraph,
     ConfirmModal,
     bar_gauge,
+    shared_bar_gauge,
     level_color,
 )
 
@@ -89,6 +89,11 @@ __all__ = [
 ]
 
 _HISTORY = 120
+# Search-as-you-type: below this many pods the table re-renders on every
+# keystroke (cheap, feels instant); at or above it the re-render is debounced so
+# typing a word into a large table does not freeze for a full rebuild per key.
+_SEARCH_DEBOUNCE_MIN_PODS = 300
+_SEARCH_DEBOUNCE_SECS = 0.12
 _HIDDEN_THEMES = {"ansi-dark", "ansi-light"}
 # Toast detail used when the pod list failed but the previous one is kept on
 # screen — the table is deliberately NOT empty, so say why.
@@ -157,7 +162,11 @@ class RenderCtx:
 
     def gauge(self, value, kind: str):
         warn, crit = self._app.cfg.threshold(kind)
-        return bar_gauge(value, warn, crit)
+        # Hot path (one call per gauge cell per refresh): hand the memoised
+        # Text straight to the table. Safe because nothing downstream mutates a
+        # gauge cell — DataTable renders the object as-is and Rich wraps/splits
+        # into copies. Use ``bar_gauge`` (which copies) anywhere else.
+        return shared_bar_gauge(value, warn, crit)
 
     def pod_name_cell(self, pod: Pod) -> Text:
         return self._app._pod_name_cell(pod)
@@ -263,10 +272,7 @@ def _status_glyph(pod: Pod) -> tuple[str, str]:
     if pod.phase == "Pending":
         return "◐", "bold yellow"
     if pod.phase == "Running":
-        parts = pod.ready.split("/")
-        if len(parts) == 2 and parts[0] == parts[1] and parts[0] != "0":
-            return "●", "bold green"
-        return "◐", "bold yellow"
+        return ("●", "bold green") if pod.fully_ready else ("◐", "bold yellow")
     return "●", "dim"
 
 
@@ -412,6 +418,7 @@ class TopApp(App):
         self._discover_namespaces = discover_namespaces
         self._auto_refresh = auto_refresh
         self._refresh_timer = None
+        self._search_timer = None  # pending debounced search re-render
         self._loaded = False
         self._quit_hint_deadline = 0.0
         # last startup-failure text, so column rebuilds while unloaded can
@@ -1528,12 +1535,8 @@ class TopApp(App):
     @classmethod
     def _safe_regex(cls, term: str):
         """A compiled case-insensitive regex for ``term``, or ``None`` to fall
-        back to substring. Returns ``None`` for a plain term, an invalid
-        pattern, an over-long term, or a catastrophic-backtracking shape — so
-        the matcher can never raise or hang the render path."""
-        if not looks_like_regex(term):
-            return None
-        return safe_compile(term, re.IGNORECASE, max_len=cls._REGEX_MAX_LEN)
+        back to substring (see :func:`podview.safe_name_regex`)."""
+        return podview.safe_name_regex(term, max_len=cls._REGEX_MAX_LEN)
 
     @classmethod
     def _term_is_regex(cls, term: str) -> bool:
@@ -1555,13 +1558,8 @@ class TopApp(App):
         if cached_matcher is not None and cached_term == term:
             return cached_matcher
 
-        rx = self._safe_regex(term)
-        if rx is not None:
-            matcher = lambda name: bool(rx.search(name[:256]))  # noqa: E731
-        else:
-            sub = term.lower()
-            matcher = lambda name: sub in name.lower()  # noqa: E731
-        self._filter_cache = (term, matcher, rx is not None)
+        matcher, is_regex = podview.make_name_matcher(term)
+        self._filter_cache = (term, matcher, is_regex)
         return matcher
 
     def _filter_is_regex(self, term: str) -> bool:
@@ -1573,43 +1571,21 @@ class TopApp(App):
         cached_term, _, is_rx = self._filter_cache
         return bool(is_rx) and cached_term == term
 
-    @staticmethod
-    def _is_problem(pod: Pod) -> bool:
-        """A pod is a 'problem' if not cleanly Running / has restarts / oom / crash."""
-        if pod.oomkilled or pod.crashloop or pod.restarts > 0:
-            return True
-        if pod.phase not in ("Running", "Succeeded"):
-            return True
-        if pod.phase == "Running":
-            parts = (pod.ready or "").split("/")
-            if not (len(parts) == 2 and parts[0] == parts[1] and parts[0] not in ("", "0")):
-                return True
-        return False
-
-    @staticmethod
-    def _is_completed(pod: Pod) -> bool:
-        # "Finished/dead" pods that hide_completed (default on) removes: completed
-        # jobs, evicted/failed pods, and pods being deleted (Terminating). This is
-        # what keeps a dead pod from lingering beside its live replacement.
-        return pod.terminating or pod.phase in ("Succeeded", "Completed", "Failed")
+    # Filtering/sorting rules live in the pure ``podview`` module; these keep the
+    # TopApp API (used by the renderer and tests) bound to the app's settings.
+    _is_problem = staticmethod(podview.is_problem)
+    _is_completed = staticmethod(podview.is_completed)
 
     def _visible_pods(self, pods: list[Pod]) -> list[Pod]:
         """Apply config-driven + live filters (name / hide_completed / only_problems)."""
         term = (self._search_term or "").strip()
-        matcher = self._compile_filter(term) if term else None
-        namespaces = set(self.namespaces)
-        out = []
-        for pd in pods:
-            if namespaces and pd.namespace not in namespaces:
-                continue
-            if matcher is not None and not matcher(pd.name):
-                continue
-            if self.cfg.hide_completed and self._is_completed(pd):
-                continue
-            if self.cfg.only_problems and not self._is_problem(pd):
-                continue
-            out.append(pd)
-        return out
+        return podview.visible_pods(
+            pods,
+            matcher=self._compile_filter(term) if term else None,
+            namespaces=self.namespaces,
+            hide_completed=self.cfg.hide_completed,
+            only_problems=self.cfg.only_problems,
+        )
 
     def _render_main_table(self) -> None:
         snap = self.snapshot
@@ -1644,8 +1620,11 @@ class TopApp(App):
             # ── grouped view: node header rows, then that node's pods ──────────
             nodes = list(snap.nodes)
             node_names = {n.name for n in nodes}
+            pods_by_node: "dict[str, list[Pod]]" = {}
+            for pd in pods:
+                pods_by_node.setdefault(pd.node, []).append(pd)
             for n in nodes:
-                node_pods = self._sorted_pods([pd for pd in pods if pd.node == n.name])
+                node_pods = self._sorted_pods(pods_by_node.get(n.name, []))
                 mt.add_row(*node_cells(n), key=f"node:{n.name}")
                 for pod in node_pods:
                     mt.add_row(*self._indent_pod_cells(pod, cols, ctx),
@@ -1740,51 +1719,12 @@ class TopApp(App):
         return _fit_cell(name, self.cfg.name_width)
 
     def _sort_value(self, pod: Pod):
-        """Return the comparable key for the active sort_key.
-
-        Returns a tuple whose first element drives ordering and whose second is
-        the pod name (stable tiebreak). For descending sorts the renderer flips
-        the result; we keep the tiebreak ascending so equal rows stay readable.
-        """
-        key = self.cfg.sort_key
-        if key == "cpu":
-            return (pod.cpu_mcpu,)
-        if key == "mem":
-            return (pod.mem_mi,)
-        if key == "cpu_pct":
-            return (pod.cpu_pct,)
-        if key == "mem_pct":
-            return (pod.mem_pct,)
-        if key == "restarts":
-            return (pod.restarts,)
-        if key == "phase":
-            return (pod.phase,)
-        if key == "node":
-            return (pod.node,)
-        if key == "namespace":
-            return (pod.namespace,)
-        if key == "name":
-            return (pod.name,)
-        if key == "age":
-            # numeric by seconds; unknown ages sort last (treated as 0 = newest).
-            # NOTE: larger age = older. Ascending shows youngest first.
-            return (pod.age_secs or 0,)
-        if key == "storage":
-            return (pod.storage_used_mi if pod.storage_used_mi is not None else -1,)
-        if key == "owner":
-            return (pod.owner_kind,)
-        # default: profile-driven weight (priority)
-        return (self.profile.weight_for(pod.name),)
+        """The comparable key for the active sort_key (see :mod:`podview`)."""
+        return podview.sort_value(pod, self.cfg.sort_key, self.profile.weight_for)
 
     def _sorted_pods(self, pods: list[Pod]) -> list[Pod]:
-        desc = self.cfg.sort_desc
-        # numeric keys sort high->low by default when descending is requested;
-        # for the profile "priority" sort the natural (ascending weight) order is
-        # the intended default, so sort_desc simply reverses whatever it produces.
-        ordered = sorted(pods, key=lambda pd: (self._sort_value(pd), pd.name))
-        if desc:
-            ordered.reverse()
-        return ordered
+        return podview.sort_pods(
+            pods, self.cfg.sort_key, self.cfg.sort_desc, self.profile.weight_for)
 
     def _render_events(self) -> None:
         et = self.query_one("#events_table", DataTable)
@@ -2432,10 +2372,6 @@ class TopApp(App):
         except Exception:
             pass
 
-    # legacy shim: the sidebar still calls set_sort_mode(mode)
-    def set_sort_mode(self, mode: str) -> None:
-        self.set_sort_key(mode)
-
     def action_toggle_group(self) -> None:
         """Toggle the node-grouped (topology) view."""
         self.cfg.group_by_node = not self.cfg.group_by_node
@@ -2469,6 +2405,7 @@ class TopApp(App):
         if not self._search_term and self.query_one("#search_bar", SearchBar).has_class("-hidden"):
             return
         self._search_term = ""
+        self._cancel_search_render()
         bar = self.query_one("#search_bar", SearchBar)
         bar.set_value("")
         bar.set_class(True, "-hidden")
@@ -2482,14 +2419,38 @@ class TopApp(App):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Live-filter the pod table as the user types in the search bar."""
-        if event.input.id == "search_input":
-            self._search_term = event.value
+        if event.input.id != "search_input":
+            return
+        if event.value == self._search_term and self._search_timer is None:
+            return  # programmatic echo (e.g. clear_search's set_value(""))
+        self._search_term = event.value
+        if not self._loaded:
             self._sync_sidebar_state()
-            if self._loaded:
-                self._render_main_table()
+            return
+        if len(self.snapshot.pods) < _SEARCH_DEBOUNCE_MIN_PODS:
+            self._cancel_search_render()
+            self._render_main_table()  # also syncs the sidebar
+            return
+        self._sync_sidebar_state()
+        self._cancel_search_render()
+        self._search_timer = self.set_timer(
+            _SEARCH_DEBOUNCE_SECS, self._flush_search_render)
+
+    def _cancel_search_render(self) -> None:
+        if self._search_timer is not None:
+            self._search_timer.stop()
+            self._search_timer = None
+
+    def _flush_search_render(self) -> None:
+        """Run a debounced search re-render now (timer fire or Enter)."""
+        pending = self._search_timer is not None
+        self._cancel_search_render()
+        if pending and self._loaded:
+            self._render_main_table()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search_input":
+            self._flush_search_render()
             # keep the filter applied; move focus back to the table
             try:
                 self.query_one("#main_table", DataTable).focus()
@@ -2537,10 +2498,6 @@ class TopApp(App):
         if self._loaded:
             self._render_main_table()
         self._request_refresh()
-
-    # legacy shim: a CSV string still routes through the list-based selector
-    def change_namespaces(self, ns_csv: str) -> None:
-        self.set_namespaces([n for n in ns_csv.split(",")])
 
     def _sync_sidebar_ns(self) -> None:
         """Re-tick the sidebar checkboxes to match ``self.namespaces`` (best effort).
@@ -2591,13 +2548,11 @@ class TopApp(App):
 
     def _shell_cmd(self, pod: Pod) -> "list[str]":
         """argv for an interactive shell in the focused pod (bash, else sh)."""
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += [
+        cmd = kubectl_argv(
+            self.context,
             "exec", "-it", "-n", pod.namespace, pod.name, "--",
             "sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh",
-        ]
+        )
         return cmd
 
     def action_shell_pod(self) -> None:
@@ -2961,10 +2916,7 @@ class TopApp(App):
 
     def _do_delete_pod(self, name: str, ns: str) -> None:
         async def runner() -> None:
-            cmd = ["kubectl"]
-            if self.context:
-                cmd += ["--context", self.context]
-            cmd += ["delete", "pod", name, "-n", ns]
+            cmd = kubectl_argv(self.context, "delete", "pod", name, "-n", ns)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -3054,11 +3006,7 @@ class TopApp(App):
 
     def _restart_cmd(self, target: str, ns: str) -> "list[str]":
         """argv for ``kubectl rollout restart`` (same --context plumbing as delete)."""
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += ["rollout", "restart", target, "-n", ns]
-        return cmd
+        return kubectl_argv(self.context, "rollout", "restart", target, "-n", ns)
 
     def _do_restart_rollout(self, target: str, ns: str) -> None:
         async def runner() -> None:

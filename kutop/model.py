@@ -225,6 +225,12 @@ class Pod:
     weight: int = 900                  # ordering weight injected from Profile
 
     @property
+    def fully_ready(self) -> bool:
+        """True when the READY column reads N/N with N > 0 (e.g. ``2/2``)."""
+        parts = (self.ready or "").split("/")
+        return len(parts) == 2 and parts[0] == parts[1] and parts[0] not in ("", "0")
+
+    @property
     def cpu_pct(self) -> int:
         return pct(self.cpu_mcpu, self.cpu_cap_mcpu)
 

@@ -8,6 +8,7 @@ here.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 from rich.console import RenderableType
@@ -28,7 +29,7 @@ from textual.widgets import (
 from ..model import Summary
 
 __all__ = [
-    "level_color", "bar_gauge", "DualThresholdSlider", "Panel", "SummaryBar",
+    "level_color", "bar_gauge", "shared_bar_gauge", "DualThresholdSlider", "Panel", "SummaryBar",
     "SearchBar", "TrendGraph", "ConfirmModal", "_severity_style",
     # re-exported from render/options.py for backward compatibility
     "OptionsModal", "ThemePreviewOverlay", "ThemePreviewSelect",
@@ -60,10 +61,29 @@ def bar_gauge(value: Optional[int], warn: int, crit: int, width: int = 10) -> Te
     than the old coarse round-to-cell that produced sparse/short bars). The
     unfilled remainder is a dim track. ``None`` -> dim placeholder so unknown
     usage is visually distinct from 0%.
+
+    The inputs are small and bounded (a clamped percentage, two thresholds and a
+    width) while the main table asks for thousands of gauges per refresh, so the
+    built ``Text`` is memoised and a copy handed out (callers may mutate it).
     """
-    if value is None:
+    return shared_bar_gauge(value, warn, crit, width).copy()
+
+
+def shared_bar_gauge(
+    value: Optional[int], warn: int, crit: int, width: int = 10
+) -> Text:
+    """Like :func:`bar_gauge` but returns the shared memoised ``Text``.
+
+    The caller must treat the result as read-only.
+    """
+    v = None if value is None else max(0, min(100, value))
+    return _bar_gauge_cached(v, warn, crit, width)
+
+
+@lru_cache(maxsize=4096)
+def _bar_gauge_cached(v: Optional[int], warn: int, crit: int, width: int) -> Text:
+    if v is None:
         return Text("·" * width, style="grey37")
-    v = max(0, min(100, value))
     color = level_color(v, warn, crit)
     # total eighths to fill across the whole bar
     total_eighths = int(round(v * width * 8 / 100))

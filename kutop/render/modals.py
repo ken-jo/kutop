@@ -16,6 +16,8 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Label, RichLog
 
+from ..kubectl import kubectl_argv
+
 __all__ = ["LogViewerModal", "DescribeModal", "YamlViewModal", "EventDetailModal"]
 
 class LogViewerModal(ModalScreen):
@@ -53,10 +55,8 @@ class LogViewerModal(ModalScreen):
 
     def _logs_cmd(self) -> "list[str]":
         """argv for the current mode. --previous logs are static, so no -f."""
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += ["logs", "-n", self.ns, self.pod_name, f"--tail={self.tail}"]
+        cmd = kubectl_argv(self.context, "logs", "-n", self.ns, self.pod_name,
+                           f"--tail={self.tail}")
         if self.container is not None:
             cmd += ["-c", self.container]
         if self._previous:
@@ -188,82 +188,18 @@ class LogViewerModal(ModalScreen):
         self._teardown()
 
 
-class DescribeModal(ModalScreen):
-    """`kubectl describe pod` viewer."""
+class KubectlOutputModal(ModalScreen):
+    """Run one kubectl command and show its output (describe / YAML viewers).
 
-    def __init__(self, pod_name: str, ns: str, context: Optional[str],
-                 owner: str = "") -> None:
-        super().__init__()
-        self.pod_name = pod_name
-        self.ns = ns
-        self.context = context
-        # e.g. "StatefulSet/<name>" — surfaced in the header when known.
-        self.owner = owner
-        self._proc = None
-
-    def compose(self) -> ComposeResult:
-        owner_suffix = f" ({self.owner})" if self.owner else ""
-        with Vertical(id="desc_box"):
-            # Text(), not markup: '[{ns}]' must survive verbatim (see
-            # LogViewerModal.compose).
-            yield Label(
-                Text(f"Describe: {self.pod_name}{owner_suffix} "
-                     f"[{self.ns}] — ESC/q to close"),
-                id="desc_hdr",
-            )
-            yield RichLog(id="desc_content", highlight=True)
-
-    async def on_mount(self) -> None:
-        log = self.query_one("#desc_content", RichLog)
-        log.write("Loading kubectl describe...")
-        cmd = ["kubectl"]
-        if self.context:
-            cmd += ["--context", self.context]
-        cmd += ["describe", "pod", self.pod_name, "-n", self.ns]
-        try:
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, err = await self._proc.communicate()
-            log.clear()
-            if out:
-                log.write(out.decode("utf-8", errors="ignore"))
-            if err:
-                log.write(f"\n[stderr]\n{err.decode('utf-8', errors='ignore')}")
-        except Exception as exc:
-            log.write(f"[error] {exc}")
-
-    def _kill_proc(self) -> None:
-        """Don't leave kubectl running after an early close — terminate the
-        in-flight process so communicate() returns and the orphan exits.
-        Mirrors :meth:`YamlViewModal._kill_proc`."""
-        proc = self._proc
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
-    def on_key(self, event) -> None:
-        if event.key in ("escape", "q"):
-            event.stop()  # see LogViewerModal.on_key: never leak the close key
-            self._kill_proc()
-            self.dismiss()
-
-    def on_unmount(self) -> None:
-        self._kill_proc()
-
-
-class YamlViewModal(ModalScreen):
-    """`kubectl get pod -o yaml` viewer.
-
-    Models DescribeModal: same async on_mount runner (no new subprocess path),
-    same close-key handling that stops the event so q/escape never leak into the
-    app bindings. The argv is factored into a static helper so it can be unit
-    tested without spinning up the screen.
+    Subclasses supply the header text, the loading line and the argv. The
+    shared runner reads the process to completion asynchronously, and every
+    close path (ESC/q, unmount on app quit) terminates an in-flight kubectl so
+    no orphan outlives the modal. The close key is stopped so q/escape never
+    leak into the app bindings. Reuses DescribeModal's styled ids
+    (#desc_box/#desc_hdr/#desc_content); only one such modal is on screen.
     """
+
+    loading_text = "Loading..."
 
     def __init__(self, pod_name: str, ns: str, context: Optional[str]) -> None:
         super().__init__()
@@ -272,33 +208,25 @@ class YamlViewModal(ModalScreen):
         self.context = context
         self._proc = None
 
-    @staticmethod
-    def _yaml_cmd(pod_name: str, ns: str, context: Optional[str]) -> "list[str]":
-        """argv for `kubectl [--context X] get pod <name> -n <ns> -o yaml`."""
-        cmd = ["kubectl"]
-        if context:
-            cmd += ["--context", context]
-        cmd += ["get", "pod", pod_name, "-n", ns, "-o", "yaml"]
-        return cmd
+    def header_text(self) -> str:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    def command(self) -> "list[str]":  # pragma: no cover - overridden
+        raise NotImplementedError
 
     def compose(self) -> ComposeResult:
-        # Reuses DescribeModal's styled ids (#desc_box/#desc_hdr/#desc_content)
-        # so the YAML viewer inherits the same modal layout without a new TCSS
-        # rule. Only one of these modals is ever on screen at a time.
         with Vertical(id="desc_box"):
-            yield Label(
-                Text(f"YAML: {self.pod_name} [{self.ns}] — ESC/q to close"),
-                id="desc_hdr",
-            )
+            # Text(), not markup: '[{ns}]' must survive verbatim (see
+            # LogViewerModal.compose).
+            yield Label(Text(self.header_text()), id="desc_hdr")
             yield RichLog(id="desc_content", highlight=True)
 
     async def on_mount(self) -> None:
         log = self.query_one("#desc_content", RichLog)
-        log.write("Loading kubectl get pod -o yaml...")
-        cmd = self._yaml_cmd(self.pod_name, self.ns, self.context)
+        log.write(self.loading_text)
         try:
             self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
+                *self.command(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -329,6 +257,44 @@ class YamlViewModal(ModalScreen):
 
     def on_unmount(self) -> None:
         self._kill_proc()
+
+
+class DescribeModal(KubectlOutputModal):
+    """`kubectl describe pod` viewer."""
+
+    loading_text = "Loading kubectl describe..."
+
+    def __init__(self, pod_name: str, ns: str, context: Optional[str],
+                 owner: str = "") -> None:
+        super().__init__(pod_name, ns, context)
+        # e.g. "StatefulSet/<name>" — surfaced in the header when known.
+        self.owner = owner
+
+    def header_text(self) -> str:
+        owner_suffix = f" ({self.owner})" if self.owner else ""
+        return (f"Describe: {self.pod_name}{owner_suffix} "
+                f"[{self.ns}] — ESC/q to close")
+
+    def command(self) -> "list[str]":
+        return kubectl_argv(self.context, "describe", "pod", self.pod_name,
+                            "-n", self.ns)
+
+
+class YamlViewModal(KubectlOutputModal):
+    """`kubectl get pod -o yaml` viewer."""
+
+    loading_text = "Loading kubectl get pod -o yaml..."
+
+    @staticmethod
+    def _yaml_cmd(pod_name: str, ns: str, context: Optional[str]) -> "list[str]":
+        """argv for `kubectl [--context X] get pod <name> -n <ns> -o yaml`."""
+        return kubectl_argv(context, "get", "pod", pod_name, "-n", ns, "-o", "yaml")
+
+    def header_text(self) -> str:
+        return f"YAML: {self.pod_name} [{self.ns}] — ESC/q to close"
+
+    def command(self) -> "list[str]":
+        return self._yaml_cmd(self.pod_name, self.ns, self.context)
 
 
 class EventDetailModal(ModalScreen):
